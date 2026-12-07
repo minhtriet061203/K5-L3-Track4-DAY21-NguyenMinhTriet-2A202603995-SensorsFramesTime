@@ -27,7 +27,15 @@ def interp_pose(t_query, odom: dict):
     Trả ba mảng cùng hình dạng với t_query.
     Ví dụ (slide 45): x = 1,00 tại 2,20 s; 1,30 tại 2,40 s → x(2,30) = 1,15.
     """
-    raise NotImplementedError("TODO CP5: interp_pose")
+    tq = np.asarray(t_query, float)
+    t = np.asarray(odom["t"], float)
+    if np.any(tq < t[0]) or np.any(tq > t[-1]):
+        raise ExtrapolationError("t_query nằm ngoài khoảng có pose")
+    yaw_u = np.unwrap(np.asarray(odom["yaw"], float))
+    x = np.interp(tq, t, odom["x"])
+    y = np.interp(tq, t, odom["y"])
+    yaw = np.interp(tq, t, yaw_u)
+    return x, y, yaw
 
 
 def project_center_at_camera_time(c_L, t_point, t_cam, calib: dict, odom: dict) -> np.ndarray:
@@ -38,7 +46,18 @@ def project_center_at_camera_time(c_L, t_point, t_cam, calib: dict, odom: dict) 
     Pose của {B} trong {W} ở thời điểm t là: p_W = rot_z(yaw)·p_B + (x, y, 0); chiều ngược lại
     p_B = rot_z(yaw)ᵀ·(p_W − (x, y, 0)). Có thể dùng lib_rot_z_batch(yaw) để có (N, 3, 3).
     """
-    raise NotImplementedError("TODO CP5: project_center_at_camera_time")
+    c_L = np.atleast_2d(np.asarray(c_L, float))
+    P_B = frames.transform(calib["T_B_L"], c_L)
+    x1, y1, yaw1 = interp_pose(np.asarray(t_point, float), odom)
+    x2, y2, yaw2 = interp_pose(np.asarray(t_cam, float), odom)
+    R1, R2 = lib_rot_z_batch(yaw1), lib_rot_z_batch(yaw2)
+    tr1 = np.column_stack([np.atleast_1d(x1), np.atleast_1d(y1), np.zeros(R1.shape[0])])
+    tr2 = np.column_stack([np.atleast_1d(x2), np.atleast_1d(y2), np.zeros(R2.shape[0])])
+    P_W = np.einsum("nij,nj->ni", R1, P_B) + tr1
+    P_B2 = np.einsum("nji,nj->ni", R2, P_W - tr2)          # R2ᵀ · (p_W − t2)
+    P_C = frames.transform(frames.inv_T(calib["T_B_C"]), P_B2)
+    uv, _ = camera.project(calib["K"], P_C)
+    return uv
 
 
 def estimate_tau(log, calib: dict, grid_ms=None, segments=("S1", "S2", "S3")) -> tuple[float, dict]:
@@ -51,7 +70,39 @@ def estimate_tau(log, calib: dict, grid_ms=None, segments=("S1", "S2", "S3")) ->
     Trả (tau_s, curves) với curves = {"grid_ms": [...], "<đoạn>": [rms...], "total": [rms...]}
     (đường cost trên lưới thô, rms tính bằng px).
     """
-    raise NotImplementedError("TODO CP5: estimate_tau")
+    if grid_ms is None:
+        grid_ms = np.arange(-50.0, 250.0 + 1e-9, 2.0)
+    grid_ms = np.asarray(grid_ms, float)
+
+    def total_sse(tau_ms, keep=None):
+        sse, n_all = 0.0, 0
+        for seg in segments:
+            try:
+                rms, n = tau_cost(log, calib, tau_ms / 1000.0, seg)
+            except ExtrapolationError:
+                rms, n = float("nan"), 0
+            if keep is not None:
+                keep[seg].append(rms)
+            if n and np.isfinite(rms):
+                sse += rms ** 2 * n
+                n_all += n
+        return sse, n_all
+
+    curves = {"grid_ms": grid_ms.tolist(), **{seg: [] for seg in segments}, "total": []}
+    sse = []
+    for g in grid_ms:
+        e, n = total_sse(g, curves)
+        sse.append(e if n else np.inf)
+        curves["total"].append(float(np.sqrt(e / n)) if n else float("nan"))
+    best = float(grid_ms[int(np.argmin(sse))])
+
+    fine = best + np.arange(-3.0, 3.0 + 1e-9, 0.25)
+    fine_sse = []
+    for g in fine:
+        e, n = total_sse(g)
+        fine_sse.append(e if n else np.inf)
+    tau_ms = float(fine[int(np.argmin(fine_sse))])
+    return tau_ms / 1000.0, curves
 
 
 def world_shift(log, calib: dict, tau: float) -> dict:
@@ -62,7 +113,40 @@ def world_shift(log, calib: dict, tau: float) -> dict:
     Trả {"dx_S1_m", "dx_S2_m", "v_S1", "v_S2" (tốc độ trung bình từ odom = quãng đường đầu–cuối / thời gian), "ratio" = dx_S1/dx_S2,
          "tau_S1_ms" = (tau + dx_S1/v_S1)·1000, "tau_S2_ms" tương tự}.
     """
-    raise NotImplementedError("TODO CP5: world_shift")
+    L = log.lidar
+    cen = scan_centers(L, calib["pole_radius"])
+    stamps = L["scan_stamp"][cen["scan_id"]]
+    t_pt = stamps - tau + cen["t_rel"]
+    P_B = frames.transform(calib["T_B_L"], cen["c_L"])
+    t_lo, t_hi = log.odom["t"][0], log.odom["t"][-1]
+
+    def per_pole(seg):
+        a, b = log.segment(seg)
+        m = (stamps >= a) & (stamps <= b) & (t_pt >= t_lo) & (t_pt <= t_hi)
+        x, y, yaw = interp_pose(t_pt[m], log.odom)
+        R = lib_rot_z_batch(yaw)
+        P_W = np.einsum("nij,nj->ni", R, P_B[m]) + np.column_stack([x, y, np.zeros_like(x)])
+        ids = cen["pole_id"][m]
+        return {int(k): P_W[ids == k].mean(axis=0) for k in np.unique(ids)}
+
+    def speed(seg):
+        a, b = log.segment(seg)
+        o = log.odom
+        m = (o["t"] >= a) & (o["t"] <= b)
+        dist = np.hypot(o["x"][m][-1] - o["x"][m][0], o["y"][m][-1] - o["y"][m][0])
+        return float(dist / (o["t"][m][-1] - o["t"][m][0]))
+
+    ref = per_pole("S0")
+    out = {}
+    for seg in ("S1", "S2"):
+        cur = per_pole(seg)
+        common = sorted(set(ref) & set(cur))
+        out[f"dx_{seg}_m"] = float(np.mean([cur[k][0] - ref[k][0] for k in common])) if common else float("nan")
+        out[f"v_{seg}"] = speed(seg)
+    out["ratio"] = out["dx_S1_m"] / out["dx_S2_m"] if out["dx_S2_m"] else float("nan")
+    for seg in ("S1", "S2"):
+        out[f"tau_{seg}_ms"] = (tau + out[f"dx_{seg}_m"] / out[f"v_{seg}"]) * 1000.0
+    return out
 
 
 def deskew_scan(points_L, t_rel, t0: float, calib: dict, odom: dict) -> np.ndarray:
@@ -71,13 +155,19 @@ def deskew_scan(points_L, t_rel, t0: float, calib: dict, odom: dict) -> np.ndarr
     Điểm i đo lúc t0 + t_rel[i]: {L} → {B} (calib["T_B_L"]) → {W} (pose lúc t0 + t_rel[i]) → {B} (pose lúc t0).
     Trả (N, 3).
     """
-    raise NotImplementedError("TODO CP5: deskew_scan")
+    P_B = frames.transform(calib["T_B_L"], points_L)
+    t_rel = np.asarray(t_rel, float)
+    x, y, yaw = interp_pose(t0 + t_rel, odom)
+    P_W = np.einsum("nij,nj->ni", lib_rot_z_batch(yaw), P_B) + np.column_stack([x, y, np.zeros_like(x)])
+    x0, y0, yaw0 = interp_pose(np.array([t0]), odom)
+    R0 = frames.rot_z(float(yaw0[0]))
+    return (P_W - np.array([x0[0], y0[0], 0.0])) @ R0
 
 
 # ---------------------------------------------------------------- cho sẵn
 def camera_time(cam: dict) -> np.ndarray:
     """Timestamp dùng để ghép số đo camera: thời điểm đo (giữa phơi sáng), không phải lúc nhận (slide 43). (cho sẵn)"""
-    return cam["t_recv"]
+    return cam["t_meas"]  # B4: ghép theo thời điểm đo, không theo lúc nhận
 
 
 def lib_rot_z_batch(yaw) -> np.ndarray:
